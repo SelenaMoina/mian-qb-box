@@ -194,7 +194,7 @@
     var cfg = getSheetsConfig();
     if (!cfg.url || !cfg.token) return Promise.reject(new Error('未配置 Google Sheets 连接'));
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 30000) : null;
     return fetch(cfg.url, {
       method: 'POST',
       redirect: 'follow',
@@ -215,7 +215,7 @@
       }
       return json;
     }).catch(function (err) {
-      if (err && err.name === 'AbortError') throw new Error('连接超时（15 秒），请检查网络或代理是否能访问 script.google.com');
+      if (err && err.name === 'AbortError') throw new Error('连接超时（30 秒），请检查网络或代理是否能访问 script.google.com');
       throw err;
     }).finally(function () {
       if (timer) clearTimeout(timer);
@@ -752,7 +752,16 @@
       return item;
     });
   }
+  function withRetry(fn, tries) {
+    return fn().catch(function (err) {
+      if (tries <= 1) throw err;
+      return new Promise(function (res) { setTimeout(res, 1200); }).then(function () { return withRetry(fn, tries - 1); });
+    });
+  }
   function writeAvatarRow(db, name, data, ver, metaId) {
+    return withRetry(function () { return writeAvatarRowOnce(db, name, data, ver, metaId); }, 3);
+  }
+  function writeAvatarRowOnce(db, name, data, ver, metaId) {
     var cached = metaId ? avatarStore[metaId] : null;
     var rid = cached ? (cached.rid || '') : '';
     var props = { '账号': { text: name }, '头像': { text: data || '' }, '头像版本': { text: ver || '' } };
@@ -908,8 +917,19 @@
     var ver = avatarVer(data);
     var oldVer = item.avatarVersion || '';
     var oldData = item.avatar || '';
-    if (oldVer === ver && oldData === data) return Promise.resolve(false);
     var name = item.name;
+    if (oldVer === ver && oldData === data) {
+      if (!ver) return Promise.resolve(false);
+      return queryAvatarRows([name]).then(function (rows) {
+        var row = rows && rows[0];
+        if (row && sTrim(row['头像版本']) === ver && row['头像']) return false;
+        return writeAvatarRow(db, name, data, ver, item.metaId).then(function (rid) {
+          cacheAvatar({ key: item.metaId, account: name, version: ver, data: data, rid: rid, ts: Date.now() });
+          persist();
+          return true;
+        });
+      });
+    }
     return writeAvatarRow(db, name, data, ver, item.metaId).then(function (rid) {
       return db.updateRecord({
         databaseId: META_ID, recordId: item.metaId, properties: { '头像版本': { text: ver } }
@@ -1282,13 +1302,6 @@
           var curVer = cur.avatarVersion || '';
           var avatarChanged = kind === 'accounts' && next.avatar !== avatarOf(cur);
           if (kind === 'accounts' && next.avatarVersion !== curVer) props['头像版本'] = { text: next.avatarVersion };
-          if (Object.keys(props).length && cur.metaId) {
-            chain = chain.then(function () {
-              return db.updateRecord({ databaseId: META_ID, recordId: cur.metaId, properties: props }).catch(function (err) {
-                throw new Error('恢复' + META_LABEL[kind] + '「' + cur.name + '」失败：' + ((err && err.message) || '请稍后重试'));
-              });
-            });
-          }
           if (kind === 'accounts' && (avatarChanged || next.avatarVersion !== curVer)) {
             (function (metaId, nm, data, ver) {
               chain = chain.then(function () {
@@ -1302,18 +1315,27 @@
               });
             })(cur.metaId || '', next.name, next.avatar, next.avatarVersion);
           }
+          if (Object.keys(props).length && cur.metaId) {
+            chain = chain.then(function () {
+              return db.updateRecord({ databaseId: META_ID, recordId: cur.metaId, properties: props }).catch(function (err) {
+                throw new Error('恢复' + META_LABEL[kind] + '「' + cur.name + '」失败：' + ((err && err.message) || '请稍后重试'));
+              });
+            });
+          }
         } else {
           chain = chain.then(function () {
-            return db.addRecord({ databaseId: META_ID, properties: metaProps(kind, next) }).catch(function (err) {
-              throw new Error('写入' + META_LABEL[kind] + '「' + next.name + '」失败：' + ((err && err.message) || '请稍后重试'));
-            });
-          }).then(function (r) {
-            if (kind !== 'accounts' || !next.avatarVersion || !next.avatar) return null;
-            var metaId = recordIdOf(r);
-            return writeAvatarRow(db, next.name, next.avatar, next.avatarVersion, '').then(function (rid) {
-              if (metaId) cacheAvatar({ key: metaId, account: next.name, version: next.avatarVersion, data: next.avatar, rid: rid, ts: Date.now() });
-            }).catch(function (err) {
-              throw new Error('写入账号「' + next.name + '」头像失败：' + ((err && err.message) || '请稍后重试'));
+            var pre = (kind === 'accounts' && next.avatarVersion && next.avatar)
+              ? writeAvatarRow(db, next.name, next.avatar, next.avatarVersion, '').catch(function (err) {
+                  throw new Error('写入账号「' + next.name + '」头像失败：' + ((err && err.message) || '请稍后重试'));
+                })
+              : Promise.resolve('');
+            return pre.then(function (rid) {
+              return db.addRecord({ databaseId: META_ID, properties: metaProps(kind, next) }).then(function (r) {
+                var metaId = recordIdOf(r);
+                if (metaId && rid) cacheAvatar({ key: metaId, account: next.name, version: next.avatarVersion, data: next.avatar, rid: rid, ts: Date.now() });
+              }).catch(function (err) {
+                throw new Error('写入' + META_LABEL[kind] + '「' + next.name + '」失败：' + ((err && err.message) || '请稍后重试'));
+              });
             });
           });
         }
@@ -2356,7 +2378,7 @@
           resetBtn.disabled = !cur.avatar && !cur.avatarVersion;
         };
         const commit = (task, okMsg, failPrefix, failTip) => task.then(function (changed) {
-          if (!changed) return;
+          if (!changed) { U.toast('已经是当前头像，无需重复上传'); return; }
           sync();
           U.toast(okMsg);
           if (onChanged) onChanged();
