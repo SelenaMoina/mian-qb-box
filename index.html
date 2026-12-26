@@ -225,11 +225,14 @@
     if (!node) return true;
     if (Array.isArray(node.or)) return node.or.some(function (n) { return matchFilterNode(row, n); });
     if (Array.isArray(node.and)) return node.and.every(function (n) { return matchFilterNode(row, n); });
-    if (node.property) {
-      var val = String(row[node.property] == null ? '' : row[node.property]);
-      if (node.text && 'equals' in node.text) return val === String(node.text.equals);
-      if (node.equals != null) return val === String(node.equals);
-      if (node.select && 'equals' in node.select) return val === String(node.select.equals);
+    if (node.property && typeof node.property === 'object') {
+      return matchFilterNode(row, node.property);
+    }
+    if (typeof node.property === 'string') {
+      var val = sTrim(row[node.property]);
+      if (node.text && 'equals' in node.text) return val === sTrim(node.text.equals);
+      if (node.equals != null) return val === sTrim(node.equals);
+      if (node.select && 'equals' in node.select) return val === sTrim(node.select.equals);
     }
     return true;
   }
@@ -294,31 +297,41 @@
     });
     demo = true;
   }
+  function isRecycle(rec) {
+    return !!(rec && rec.type === 'consume' && sTrim(rec.purpose) === '回收');
+  }
   function rowToRecord(row) {
     var type = TYPE_BY_LABEL[sTrim(row['类型'])] || 'recharge';
+    var purpose = sTrim(row['用途']);
+    var isRec = (type === 'consume' && purpose === '回收');
+    var rawDisc = row['折扣'];
+    var discVal = null;
+    if (type === 'recharge' && rawDisc != null && rawDisc !== '') discVal = nNum(rawDisc);
+    else if (isRec && rawDisc != null && rawDisc !== '' && nNum(rawDisc) > 0) discVal = nNum(rawDisc);
     return {
       id: row._id || row.id || uid('rec'),
       accountId: sTrim(row['账号']),
       type: type,
       date: s10(row['日期']) || today(),
       qty: nNum(row['数量QB']),
-      discount: type === 'recharge' && row['折扣'] != null ? nNum(row['折扣']) : null,
-      paid: type === 'recharge' ? nNum(row['实付金额']) : 0,
+      discount: discVal,
+      paid: (type === 'recharge' || isRec) ? nNum(row['实付金额']) : 0,
       agentId: sTrim(row['代理人']) || null,
       role: sTrim(row['角色名']),
-      purpose: sTrim(row['用途']),
+      purpose: purpose,
       remark: sTrim(row['备注']),
       createdAt: 0
     };
   }
   function recordToProps(rec) {
+    var isRec = isRecycle(rec);
     var p = {
       '账号': { text: rec.accountId || '' },
       '类型': { select: TYPES[rec.type] ? TYPES[rec.type].label : '充值' },
       '数量QB': { number: Math.abs(+rec.qty || 0) },
       '日期': { date: rec.date || today() }
     };
-    if (rec.type === 'recharge') {
+    if (rec.type === 'recharge' || isRec) {
       p['折扣'] = { number: rec.discount == null ? 0 : rec.discount };
       p['实付金额'] = { currency: round2(rec.paid || 0) };   // 线上字段类型为 currency
     } else {
@@ -326,7 +339,7 @@
       p['实付金额'] = { currency: 0 };
     }
     p['代理人'] = { text: rec.type === 'recharge' ? (rec.agentId || '') : '' };
-    p['角色名'] = { text: rec.type === 'consume' ? (rec.role || '') : '' };
+    p['角色名'] = { text: (rec.type === 'consume' && !isRec) ? (rec.role || '') : '' };
     p['用途'] = { text: rec.purpose || '' };
     p['备注'] = { text: rec.remark || '' };
     return p;
@@ -551,12 +564,16 @@
     });
     if (!db || !orNodes.length) return Promise.resolve([]);
     var filter = orNodes.length === 1 ? orNodes[0] : { or: orNodes };
+    var wanted = {};
+    (names || []).forEach(function (n) { wanted[sTrim(n)] = true; });
     return paged(function (cursor) {
       return db.query(Object.assign({
         databaseId: AVATAR_ID,
         filter: filter,
         pageSize: PAGE_SIZE
       }, cursor ? { startCursor: cursor } : {}));
+    }).then(function (rows) {
+      return (rows || []).filter(function (r) { return wanted[sTrim(r['账号'])]; });
     });
   }
   function runAvatarSync() {
@@ -679,8 +696,13 @@
   function saveRecord(input) {
     var rec = Object.assign({}, input);
     rec.date = rec.date || today();
-    if (rec.type === 'recharge') rec.paid = round2(Math.abs(rec.qty) * (rec.discount || 0));
-    else rec.paid = 0;
+    if (rec.type === 'recharge' || isRecycle(rec)) {
+      if (rec.paid != null && isFinite(rec.paid) && rec.paid > 0) rec.paid = round2(rec.paid);
+      else if (rec.discount != null && rec.discount > 0) rec.paid = round2(Math.abs(rec.qty) * rec.discount);
+      else rec.paid = 0;
+    } else {
+      rec.paid = 0;
+    }
     var props = recordToProps(rec);
     var db = sdk();
     if (!db) return Promise.reject(new Error(OFFLINE_MSG));
@@ -1056,19 +1078,29 @@
     });
   }
   function summarize(recs) {
-    var o = { count: 0, rechargeQB: 0, paid: 0, rechargeCount: 0, consumeQB: 0, consumeCount: 0, special: 0, balance: 0, rate: null };
+    var o = { count: 0, rechargeQB: 0, paid: 0, rechargeCount: 0, consumeQB: 0, consumeCount: 0, special: 0, balance: 0, rate: null, recycleQB: 0, recyclePaid: 0, recycleCount: 0, recyclePaidQB: 0, recycleRate: null };
     (recs || []).forEach(function (r) {
       o.count++;
       if (r.type === 'recharge') { o.rechargeQB += r.qty; o.paid += (r.paid || 0); o.rechargeCount++; }
-      else if (r.type === 'consume') { o.consumeQB += r.qty; o.consumeCount++; }
+      else if (r.type === 'consume') {
+        o.consumeQB += r.qty; o.consumeCount++;
+        if (isRecycle(r)) {
+          o.recycleQB += r.qty;
+          o.recycleCount++;
+          if (r.paid > 0) { o.recyclePaid += r.paid; o.recyclePaidQB += r.qty; }
+        }
+      }
       else if (r.type === 'gift') { o.special += r.qty; }
     });
     o.rechargeQB = round2(o.rechargeQB);
     o.consumeQB = round2(o.consumeQB);
     o.paid = round2(o.paid);
     o.special = round2(o.special);
+    o.recycleQB = round2(o.recycleQB);
+    o.recyclePaid = round2(o.recyclePaid);
     o.balance = round2(o.rechargeQB + o.special - o.consumeQB);
     o.rate = o.rechargeQB > 0 ? Math.round((o.paid / o.rechargeQB) * 1000) / 1000 : null;
+    o.recycleRate = o.recyclePaidQB > 0 ? Math.round((o.recyclePaid / o.recyclePaidQB) * 1000) / 1000 : null;
     return o;
   }
   var byDateDesc = function (a, b) { return a.date === b.date ? (b.createdAt || 0) - (a.createdAt || 0) : (a.date < b.date ? 1 : -1); };
@@ -1450,7 +1482,7 @@
     get lastError() { return lastError; },
     today: today, parseDate: parseDate, addDays: addDays,
     monthStart: monthStart, round2: round2, money: money, qbf: qbf,
-    parseDiscount: parseDiscount, discountToInput: discountToInput, rateText: rateText,
+    parseDiscount: parseDiscount, discountToInput: discountToInput, rateText: rateText, isRecycle: isRecycle,
     findById: findById, accountName: accountName, agentName: agentName, typeMeta: typeMeta,
     addMeta: addMeta, renameMeta: renameMeta, removeMeta: removeMeta, toggleAccount: toggleAccount, setAccountQQ: setAccountQQ, setAccountAvatar: setAccountAvatar, reorderMeta: reorderMeta,
     saveRecord: saveRecord, deleteRecord: deleteRecord, getRecord: getRecord, signedQty: signedQty,
@@ -1853,10 +1885,13 @@
     const acc = S.accountName(r.accountId);
     const isConsume = r.type === 'consume';
     const q = S.signedQty(r);
+    const isRec = S.isRecycle(r);
     const sub = isConsume
-      ? [r.role, r.purpose].filter(Boolean).join(' · ') || '未填写角色 / 用途'
+      ? (isRec ? (r.remark || '回收') : (r.role || r.remark || '未填写角色'))
       : [r.type === 'recharge' ? S.agentName(r.agentId) : '', r.remark].filter(Boolean).join(' · ') || (r.type === 'recharge' ? '未填代理人' : '—');
-    const right2 = isConsume ? (r.purpose || '') : (r.type === 'recharge' ? '折扣 ' + S.rateText(r.discount) + ' · ' + S.money(r.paid) : '');
+    const right2 = isRec
+      ? (['回收', r.discount != null ? S.rateText(r.discount) : '', r.paid > 0 ? S.money(r.paid) : ''].filter(Boolean).join(' · '))
+      : (isConsume ? (r.purpose || '') : (r.type === 'recharge' ? '折扣 ' + S.rateText(r.discount) + ' · ' + S.money(r.paid) : ''));
     return `
       <button class="rec" data-act="edit-record" data-id="${r.id}">
         <span class="rec-badge" style="color:${t.color};background:${t.soft}">${t.label}</span>
@@ -1951,7 +1986,7 @@
         <div class="stat-card out">
           <div class="sc-cap">消费概览</div>
           <div class="sc-num" data-sp-bindable="database" data-sp-database-id="4PDKKaEdjVOM7m6NQX6m8z">${S.qbf(baseSum.consumeQB)}<span>QB</span></div>
-          <div class="gift-note sc-note">${purposeRows.length ? `主要用途 ${esc(purposeRows[0].name)} · ${S.qbf(purposeRows[0].qb)} QB` : '暂无消费记录'}</div>
+          <div class="gift-note sc-note">${baseSum.recycleCount ? `含回收 ${S.qbf(baseSum.recycleQB)} QB${baseSum.recyclePaid > 0 ? ' · 回款 ' + S.money(baseSum.recyclePaid) : ''}${baseSum.recycleRate != null ? ' · 均折 ' + baseSum.recycleRate.toFixed(3) : ''}` : (purposeRows.length ? `主要用途 ${esc(purposeRows[0].name)} · ${S.qbf(purposeRows[0].qb)} QB` : '暂无消费记录')}</div>
           <div class="sc-grid">
             <div><b>${baseSum.consumeCount}</b><span>笔数</span></div>
             <div><b>${maxConsume ? S.qbf(maxConsume) : '—'}</b><span>最大单笔</span></div>
@@ -2163,18 +2198,25 @@
     const src = editing || opts.copyFrom || null;
     const defaultType = src ? src.type : (opts.flow === 'out' ? 'consume' : 'recharge');
     let purposePending = false;
+    let calcMode = (opts.copyFrom && opts.copyFrom.calcMode) ? opts.copyFrom.calcMode : 'discount';
     const form = {
       id: editing ? editing.id : null,
       type: defaultType,
       accountId: src ? src.accountId : (opts.accountId || last.lastAccountId || (st.accounts[0] || {}).id || ''),
       date: editing ? editing.date : S.today(),
       qty: src ? String(src.qty) : '',
-      discount: src ? (typeof src.discount === 'string' ? src.discount : (src.discount ? S.discountToInput(src.discount) : (last.lastDiscount || '92'))) : (last.lastDiscount || '92'),
+      discount: src ? (typeof src.discount === 'string' ? src.discount : (src.discount ? S.discountToInput(src.discount) : (src.type === 'recharge' ? (last.lastDiscount || '92') : ''))) : (last.lastDiscount || '92'),
+      paid: (src && (src.type === 'recharge' || S.isRecycle(src)) && src.paid != null && String(src.paid) !== '' && Number(src.paid) > 0) ? String(S.round2(Number(src.paid))) : '',
       agentId: src ? (src.agentId || (st.agents[0] || {}).id || '') : (last.lastAgentId || (st.agents[0] || {}).id || ''),
       role: src ? (src.role || '') : '',
       purpose: src ? (src.purpose || '') : '',
       remark: src ? (src.remark || '') : ''
     };
+    const isRecycleMode = () => form.type === 'consume' && String(form.purpose || '').trim() === '回收';
+    if ((form.type === 'recharge' || isRecycleMode()) && !form.paid && parseFloat(form.qty) > 0) {
+      const initRate = S.parseDiscount(form.discount);
+      if (initRate != null) form.paid = String(S.round2(parseFloat(form.qty) * initRate));
+    }
     function typeChipList() {
       return ['recharge', 'gift', 'consume'].map(k => {
         const t = S.TYPES[k];
@@ -2184,6 +2226,7 @@
     function bodyHTML() {
       const isRecharge = form.type === 'recharge';
       const isConsume = form.type === 'consume';
+      const isRec = isRecycleMode();
       const accs = st.accounts;
       if (!accs.length) {
         return `<div class="empty"><div class="empty-title">还没有账号</div><div class="empty-text">请先在设置 → 账号管理中添加</div>
@@ -2217,14 +2260,14 @@
       ${isRecharge ? `
       <div class="field-2">
         <div class="field">
-          <label class="label">折扣（如 92 / 90.5 / 0.1）</label>
-          <input type="text" class="input" inputmode="decimal" maxlength="5" data-field="discount" value="${form.discount}" placeholder="92">
+          <label class="label">折扣（如 92 / 90.5）</label>
+          <input type="text" class="input" inputmode="decimal" maxlength="6" data-field="discount" value="${esc(form.discount)}" placeholder="92">
           <div class="hint" data-role="rate-hint">${calcInfo.hint}</div>
         </div>
         <div class="field">
-          <label class="label">实付金额</label>
-          <div class="readonly" data-role="paid">${calcInfo.paid}</div>
-          <div class="hint">自动计算，不可修改</div>
+          <label class="label">实付金额（¥）</label>
+          <input type="number" step="0.01" min="0" class="input" inputmode="decimal" data-field="paid" value="${esc(form.paid)}" placeholder="如 920">
+          <div class="hint" data-role="paid-hint">${calcInfo.paidHint}</div>
         </div>
       </div>
       <div class="field qty-quick">
@@ -2236,37 +2279,99 @@
       </div>` : ''}
       ${isConsume ? `
       <div class="field">
-        <label class="label">角色名</label>
-        <input type="text" class="input" data-field="role" value="${esc(form.role)}" placeholder="如 王者-星耀" maxlength="30">
-        ${st.roles.length ? `<div class="chips tight-list">${st.roles.map(r => `<button class="chip xs ${form.role === r.name ? 'on' : ''}" data-role-pick="${esc(r.name)}">${esc(r.name)}</button>`).join('')}</div>` : ''}
-      </div>
-      <div class="field">
         <label class="label">用途</label>
         <div class="chips tight-list">
           ${st.purposes.map(p => `<button class="chip xs ${form.purpose === p.name ? 'on' : ''}" data-purpose-pick="${esc(p.name)}">${esc(p.name)}</button>`).join('')}
           <button class="chip xs add" data-add-purpose>＋ 新增</button>
         </div>
-      </div>` : ''}
+      </div>
+      ${isRec ? `
+      <div class="field-2">
+        <div class="field">
+          <label class="label">回收折扣（如 95 / 92.5）</label>
+          <input type="text" class="input" inputmode="decimal" maxlength="6" data-field="discount" value="${esc(form.discount)}" placeholder="选填，如 95">
+          <div class="hint" data-role="rate-hint">${calcInfo.hint}</div>
+        </div>
+        <div class="field">
+          <label class="label">实收金额（¥）</label>
+          <input type="number" step="0.01" min="0" class="input" inputmode="decimal" data-field="paid" value="${esc(form.paid)}" placeholder="选填，如 950">
+          <div class="hint" data-role="paid-hint">${calcInfo.paidHint}</div>
+        </div>
+      </div>
+      <div class="field qty-quick">
+        ${[88, 90, 92, 95, 100].map(v => `<button class="chip xs" data-disc="${v}">${v}</button>`).join('')}
+      </div>` : `
+      <div class="field">
+        <label class="label">角色名</label>
+        <input type="text" class="input" data-field="role" value="${esc(form.role)}" placeholder="如 王者-星耀" maxlength="30">
+        ${st.roles.length ? `<div class="chips tight-list">${st.roles.map(r => `<button class="chip xs ${form.role === r.name ? 'on' : ''}" data-role-pick="${esc(r.name)}">${esc(r.name)}</button>`).join('')}</div>` : ''}
+      </div>`}` : ''}
       <div class="field">
         <label class="label">备注</label>
         <textarea class="input textarea" data-field="remark" rows="2" placeholder="可不填">${esc(form.remark)}</textarea>
       </div>`;
     }
     function calcPaid() {
-      const rate = S.parseDiscount(form.discount);
       const q = parseFloat(form.qty) || 0;
+      if (calcMode === 'paid') {
+        const p = parseFloat(form.paid);
+        const moneyLabel = isRecycleMode() ? '实收' : '实付';
+        if (!isFinite(p) || p <= 0) {
+          return {
+            hint: '填' + moneyLabel + '后自动反算',
+            paidHint: form.paid ? moneyLabel + '需大于 0' : '填折扣或' + moneyLabel + '均可'
+          };
+        }
+        if (q <= 0) {
+          return {
+            hint: '填数量后自动反算',
+            paidHint: '填' + moneyLabel + '，反算折扣'
+          };
+        }
+        const rate = Math.round((p / q) * 10000) / 10000;
+        return {
+          hint: '= ' + S.rateText(rate) + ' 折合 · 已反算',
+          paidHint: '填' + moneyLabel + '，反算折扣'
+        };
+      }
+      const rate = S.parseDiscount(form.discount);
+      const moneyLabel = isRecycleMode() ? '实收' : '实付';
       return {
-        hint: rate == null ? '折扣无效' : '= ' + S.rateText(rate) + ' 折合',
-        paid: rate == null ? '—' : S.money(S.round2(q * rate))
+        hint: form.discount === '' ? (isRecycleMode() ? '选填折扣' : '折扣无效') : (rate == null ? '折扣无效' : '= ' + S.rateText(rate) + ' 折合'),
+        paidHint: (rate != null && q > 0) ? '由折扣自动计算，也可改' : ('填折扣或' + moneyLabel + '均可')
       };
     }
-    function refreshCalc() {
+    function syncDerived() {
+      const q = parseFloat(form.qty) || 0;
+      if (calcMode === 'paid') {
+        const p = parseFloat(form.paid);
+        if (q > 0 && isFinite(p) && p > 0) {
+          const rate = Math.round((p / q) * 10000) / 10000;
+          form.discount = S.discountToInput(rate);
+        } else {
+          form.discount = '';
+        }
+      } else {
+        const rate = S.parseDiscount(form.discount);
+        if (q > 0 && rate != null) {
+          form.paid = String(S.round2(q * rate));
+        } else {
+          form.paid = '';
+        }
+      }
+    }
+    function refreshCalc(sourceField) {
       if (!layer) return;
+      syncDerived();
       const c = calcPaid();
       const hint = layer.querySelector('[data-role="rate-hint"]');
-      const paid = layer.querySelector('[data-role="paid"]');
+      const paidHint = layer.querySelector('[data-role="paid-hint"]');
+      const discEl = layer.querySelector('[data-field="discount"]');
+      const paidEl = layer.querySelector('[data-field="paid"]');
       if (hint) hint.textContent = c.hint;
-      if (paid) paid.textContent = c.paid;
+      if (paidHint) paidHint.textContent = c.paidHint;
+      if (sourceField !== 'discount' && discEl && discEl.value !== form.discount) discEl.value = form.discount;
+      if (sourceField !== 'paid' && paidEl && paidEl.value !== form.paid) paidEl.value = form.paid;
     }
     function renderBody() {
       U.setHtml(layer.querySelector('.sheet-body'), bodyHTML());
@@ -2283,7 +2388,9 @@
           const f = e.target.dataset.field;
           if (!f) return;
           form[f] = e.target.value;
-          if (f === 'qty' || f === 'discount') refreshCalc();
+          if (f === 'discount') { calcMode = 'discount'; refreshCalc('discount'); }
+          else if (f === 'paid') { calcMode = 'paid'; refreshCalc('paid'); }
+          else if (f === 'qty') { refreshCalc('qty'); }
         });
         el.addEventListener('change', e => {
           const f = e.target.dataset.field;
@@ -2292,15 +2399,42 @@
         el.addEventListener('click', e => {
           const t = e.target;
           const tp = t.closest('[data-type-pick]');
-          if (tp) { form.type = tp.dataset.typePick; renderBody(); return; }
+          if (tp) {
+            const prevType = form.type;
+            form.type = tp.dataset.typePick;
+            if (prevType !== form.type) {
+              if (form.type === 'recharge' && !form.discount) {
+                form.discount = last.lastDiscount || '92';
+                calcMode = 'discount';
+                syncDerived();
+              } else if (form.type === 'consume' && isRecycleMode() && !editing) {
+                form.discount = '';
+                form.paid = '';
+                calcMode = 'discount';
+              }
+            }
+            renderBody();
+            return;
+          }
           const qb = t.closest('[data-qty]');
-          if (qb) { form.qty = qb.dataset.qty; renderBody(); return; }
+          if (qb) { form.qty = qb.dataset.qty; syncDerived(); renderBody(); return; }
           const dc = t.closest('[data-disc]');
-          if (dc) { form.discount = dc.dataset.disc; renderBody(); return; }
+          if (dc) { form.discount = dc.dataset.disc; calcMode = 'discount'; syncDerived(); renderBody(); return; }
           const rp = t.closest('[data-role-pick]');
           if (rp) { form.role = rp.dataset.rolePick; renderBody(); return; }
           const pp = t.closest('[data-purpose-pick]');
-          if (pp) { form.purpose = form.purpose === pp.dataset.purposePick ? '' : pp.dataset.purposePick; renderBody(); return; }
+          if (pp) {
+            const nextP = form.purpose === pp.dataset.purposePick ? '' : pp.dataset.purposePick;
+            const wasRec = isRecycleMode();
+            form.purpose = nextP;
+            if (!wasRec && isRecycleMode()) {
+              form.discount = '';
+              form.paid = '';
+              calcMode = 'discount';
+            }
+            renderBody();
+            return;
+          }
           if (t.closest('[data-add-purpose]')) {
             if (purposePending) return;
             U.prompt({ title: '新增用途', placeholder: '如 王者荣耀' }).then(name => {
@@ -2330,6 +2464,8 @@
               accountId: form.accountId,
               qty: form.qty,
               discount: form.discount,
+              paid: form.paid,
+              calcMode: calcMode,
               agentId: form.agentId,
               role: form.role,
               purpose: form.purpose,
@@ -2372,9 +2508,29 @@
       if (!qty || isNaN(qty)) { U.toast('请输入数量'); return; }
       if (qty <= 0) { U.toast('数量需大于 0'); return; }
       let rate = null;
+      let paid = 0;
       if (form.type === 'recharge') {
-        rate = S.parseDiscount(form.discount);
-        if (rate == null) { U.toast('折扣格式不对：填 92 表示 0.92，低于 1 折填 0.1 这样的小数'); return; }
+        if (calcMode === 'paid') {
+          const paidVal = parseFloat(form.paid);
+          if (!isFinite(paidVal) || paidVal <= 0) { U.toast('请输入大于 0 的实付金额，或改填折扣'); return; }
+          paid = S.round2(paidVal);
+          rate = Math.round((paid / Math.abs(qty)) * 10000) / 10000;
+        } else {
+          rate = S.parseDiscount(form.discount);
+          if (rate == null) { U.toast('折扣格式不对：填 92 表示 0.92，低于 1 折填 0.1 这样的小数'); return; }
+          paid = S.round2(Math.abs(qty) * rate);
+        }
+      } else if (isRecycleMode()) {
+        if (calcMode === 'paid' && String(form.paid || '').trim() !== '') {
+          const paidVal = parseFloat(form.paid);
+          if (!isFinite(paidVal) || paidVal <= 0) { U.toast('实收金额需大于 0'); return; }
+          paid = S.round2(paidVal);
+          rate = Math.round((paid / Math.abs(qty)) * 10000) / 10000;
+        } else if (String(form.discount || '').trim() !== '') {
+          rate = S.parseDiscount(form.discount);
+          if (rate == null) { U.toast('回收折扣格式不对：填 95 表示 0.95'); return; }
+          paid = S.round2(Math.abs(qty) * rate);
+        }
       }
       const rec = {
         type: form.type,
@@ -2382,8 +2538,9 @@
         date: form.date || S.today(),
         qty: Math.abs(qty),
         discount: rate,
+        paid: paid,
         agentId: form.type === 'recharge' ? form.agentId : null,
-        role: form.type === 'consume' ? (form.role || '') : '',
+        role: (form.type === 'consume' && !isRecycleMode()) ? (form.role || '') : '',
         purpose: form.type === 'consume' ? (form.purpose || '') : '',
         remark: form.remark || ''
       };
